@@ -45,6 +45,26 @@ export class GameState {
   readonly rooms = new Map<number, RoomInfo>();
   totalMembers = 0;
   roomCount = 0;
+  selectedRoom: number | null = null; // 仅该房间的玩家进入 3D 视图；null = 未加载任何房间
+
+  /** 选中/切换房间：清空视图并用位置快照播种（点击列表项时才加载该房数据）。 */
+  selectRoom(roomId: number | null, snapshot?: { connectionId: string; x: number; y: number }[]): void {
+    this.selectedRoom = roomId;
+    this.players.clear();
+    if (roomId !== null && snapshot) {
+      for (const s of snapshot) {
+        this.players.set(s.connectionId, {
+          id: s.connectionId, roomId, x: s.x, y: s.y,
+          team: null, hp: 100, alive: true, lastSeen: performance.now(),
+        });
+      }
+    }
+  }
+
+  /** 房间事件是否进入 3D 视图（未选中或非同房间 → 只记日志不渲染）。 */
+  private inView(roomId: number): boolean {
+    return this.selectedRoom === roomId;
+  }
 
   roomInfo(id: number): RoomInfo {
     let r = this.rooms.get(id);
@@ -65,20 +85,28 @@ export class GameState {
     return p;
   }
 
-  /** 应用一条服务器消息，返回需要上屏的日志与特效。 */
+  /** 应用一条服务器消息，返回需要上屏的日志与特效。
+      玩家/对战实体事件按 selectedRoom 过滤；日志不受过滤影响。 */
   apply(msg: Envelope): { log?: LogEntry; fx?: AppliedFx } {
     switch (msg.type) {
       case "moved": {
         const d = msg.data as MovedPayload;
+        if (!this.inView(d.roomId)) return {};
         const p = this.player(d.roomId, d.connectionId);
         p.roomId = d.roomId;
         p.x = d.x;
         p.y = d.y;
         return {};
       }
+      case "moved_out": {
+        // 玩家离开视野（服务端暂未发送，前向兼容：收到即从视图移除）
+        const d = msg.data as MovedPayload;
+        if (this.inView(d.roomId)) this.players.delete(d.connectionId);
+        return {};
+      }
       case "chat": {
         const d = msg.data as ChatEventPayload;
-        this.player(d.roomId, d.from);
+        if (this.inView(d.roomId)) this.player(d.roomId, d.from);
         return { log: { cls: "", text: `[房${d.roomId}] ${d.from}: ${d.content}` } };
       }
       case "system":
@@ -86,28 +114,32 @@ export class GameState {
 
       case "battle_player_joined": {
         const d = msg.data as BattlePlayerJoinedPayload;
-        this.player(d.roomId, d.playerId).team = d.team as "A" | "B";
+        if (this.inView(d.roomId)) this.player(d.roomId, d.playerId).team = d.team as "A" | "B";
         return { log: { cls: "sys", text: `[房${d.roomId}] ${d.playerId} 加入 ${d.team} 队（A:${d.teamACount} B:${d.teamBCount}）` } };
       }
       case "battle_player_left": {
         const d = msg.data as BattlePlayerLeftPayload;
-        const p = this.player(d.roomId, d.playerId);
-        p.team = null;
+        if (this.inView(d.roomId)) this.player(d.roomId, d.playerId).team = null;
         return { log: { cls: "sys", text: `[房${d.roomId}] ${d.playerId} 退出对战` } };
       }
       case "battle_started": {
         const d = msg.data as BattleStartedPayload;
         this.roomInfo(d.roomId).battling = true;
-        for (const info of d.players) {
-          const p = this.player(d.roomId, info.id);
-          p.team = info.team as "A" | "B";
-          p.hp = info.hp;
-          p.alive = info.alive;
+        if (this.inView(d.roomId)) {
+          for (const info of d.players) {
+            const p = this.player(d.roomId, info.id);
+            p.team = info.team as "A" | "B";
+            p.hp = info.hp;
+            p.alive = info.alive;
+          }
         }
         return { log: { cls: "end", text: `[房${d.roomId}] ⚔ 对战开始（${d.players.length} 人）` } };
       }
       case "battle_action_event": {
         const d = msg.data as BattleActionEventPayload;
+        if (!this.inView(d.roomId)) {
+          return { log: { cls: "atk", text: `[房${d.roomId}] ${d.actorId} → ${d.targetId} (-${d.damage}, 剩 ${d.targetHp})` } };
+        }
         const actor = this.player(d.roomId, d.actorId);
         const target = this.player(d.roomId, d.targetId);
         target.hp = d.targetHp;
@@ -118,16 +150,18 @@ export class GameState {
       }
       case "battle_player_died": {
         const d = msg.data as BattlePlayerDiedPayload;
-        const p = this.player(d.roomId, d.playerId);
-        p.hp = 0;
-        p.alive = false;
+        if (this.inView(d.roomId)) {
+          const p = this.player(d.roomId, d.playerId);
+          p.hp = 0;
+          p.alive = false;
+        }
         const reason = d.reason === "leave" ? "离场" : "阵亡";
         return { log: { cls: "die", text: `[房${d.roomId}] ✝ ${d.playerId}（${d.team} 队）${reason}` } };
       }
       case "battle_ended": {
         const d = msg.data as BattleEndedPayload;
         this.roomInfo(d.roomId).battling = false;
-        // 对战重置：清掉参战标记，下一场需重新 battle_join
+        // 对战重置：清掉参战标记，下一场需重新 battle_join（players 只含选中房间，天然隔离）
         for (const p of this.players.values()) {
           if (p.roomId === d.roomId) {
             p.team = null;

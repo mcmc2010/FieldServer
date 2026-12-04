@@ -1,4 +1,4 @@
-import type { Envelope, RoomsResponse } from "./types";
+import type { Envelope, MovementResponse, RoomsResponse } from "./types";
 
 export type MessageHandler = (msg: Envelope) => void;
 export type ConnStateHandler = (connected: boolean) => void;
@@ -40,6 +40,19 @@ export async function fetchRooms(): Promise<RoomsResponse | null> {
     const resp = await fetch("/rooms");
     if (!resp.ok) return null;
     return (await resp.json()) as RoomsResponse;
+  } catch {
+    return null;
+  }
+}
+
+// 选中房间时获取其当前位置快照（懒加载：仅点击列表项时调用）。
+// 404 = 该房间尚无移动实例，视为空房。
+export async function fetchMovement(roomId: number): Promise<MovementResponse | null> {
+  try {
+    const resp = await fetch(`/movement/${roomId}`);
+    if (resp.status === 404) return { roomId, players: [] };
+    if (!resp.ok) return null;
+    return (await resp.json()) as MovementResponse;
   } catch {
     return null;
   }

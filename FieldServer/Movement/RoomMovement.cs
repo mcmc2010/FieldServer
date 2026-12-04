@@ -104,9 +104,29 @@ public sealed class RoomMovement : IRoomMovement
             tracked.UpdatedAt = now;
             position = new PlayerPosition(x, y);
 
-            // 广播给房间全部成员（含发送者，作为权威位置回执）
-            _room?.Broadcast(OutgoingMessage.Of(MessageTypes.Moved,
-                new MovedPayload(RoomId, connectionId, x, y, now.ToUnixTimeMilliseconds())));
+            var message = OutgoingMessage.Of(MessageTypes.Moved,
+                new MovedPayload(RoomId, connectionId, x, y, now.ToUnixTimeMilliseconds()));
+
+            if (_room is null) return MoveResult.Ok;
+
+            if (_options.VisionRange <= 0)
+            {
+                // 无视野限制：全房间广播（含发送者作为权威回执）
+                _room.Broadcast(message);
+                return MoveResult.Ok;
+            }
+
+            // AOI 视野投递：只投给视野半径内的成员。
+            // 本人在锁内必收（权威回执）；查不到位置的成员宁多勿漏。
+            var radius2 = _options.VisionRange * _options.VisionRange;
+            _room.Broadcast(message, memberId =>
+            {
+                if (memberId == connectionId) return true;
+                if (!_players.TryGetValue(memberId, out var other)) return true;
+                var dx = x - other.X;
+                var dy = y - other.Y;
+                return dx * dx + dy * dy <= radius2;
+            });
             return MoveResult.Ok;
         }
     }

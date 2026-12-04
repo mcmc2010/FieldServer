@@ -7,6 +7,7 @@ using FieldServer.Configuration;
 using FieldServer.Connections;
 using FieldServer.Messaging;
 using FieldServer.Movement;
+using FieldServer.RateLimiting;
 using FieldServer.Rooms;
 
 namespace FieldServer.Services;
@@ -58,6 +59,8 @@ public sealed class WebSocketSession
         };
 
         var buffer = ArrayPool<byte>.Shared.Rent(_options.MaxMessageBytes + 1024);
+        var rateLimiter = new ConnectionRateLimiter(_options.RateLimit);
+        var violations = 0;
         _logger.LogDebug("连接 {Id} 建立", connection.Id);
         try
         {
@@ -80,6 +83,18 @@ public sealed class WebSocketSession
                 if (message is null || string.IsNullOrWhiteSpace(message.Type))
                 {
                     await connection.SendAsync(OutgoingMessage.Error("缺少消息类型 type"));
+                    continue;
+                }
+
+                // 每连接限流：超限只回 error，累计超限达上限则断开（防止无限刷 error 造成放大）
+                if (!rateLimiter.TryAcquire(message.Type))
+                {
+                    if (++violations >= Math.Max(1, _options.RateLimit.MaxViolations))
+                    {
+                        _logger.LogWarning("连接 {Id} 持续超限（累计 {Count} 次），断开", connection.Id, violations);
+                        break;
+                    }
+                    await connection.SendAsync(OutgoingMessage.Error("操作过于频繁，请稍后再试"));
                     continue;
                 }
 

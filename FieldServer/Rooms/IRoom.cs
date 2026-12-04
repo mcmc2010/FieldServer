@@ -18,4 +18,10 @@ public interface IRoom
 
     /// <summary>向全部成员广播（消息只序列化一次）。可排除某个连接。</summary>
     void Broadcast(OutgoingMessage message, string? excludeConnectionId = null);
+
+    /// <summary>
+    /// 按过滤器广播：谓词对每个成员连接 ID 求值，true 才投递（AOI 视野投递用）。
+    /// 观察者通道不受影响，始终收到全量事件。
+    /// </summary>
+    void Broadcast(OutgoingMessage message, Func<string, bool> includeMember);
 }

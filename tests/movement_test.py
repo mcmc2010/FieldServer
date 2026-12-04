@@ -24,6 +24,7 @@ FAILURES: list[str] = []
 
 # 与 rooms.yaml 的 Movement 配置一致
 FIELD_W, FIELD_H, MOVE_SPEED = 100.0, 100.0, 10.0
+VISION_RANGE = 15.0
 
 
 def check(name: str, ok: bool, detail: str = ""):
@@ -198,6 +199,54 @@ async def test_speed_limit(url: str, room_id: int = 34):
     await p.close()
 
 
+async def test_vision(url: str, room_id: int = 36):
+    print(f"[测试6] 视野 AOI（房间 {room_id}，视野半径={VISION_RANGE}）")
+    a, b = Player(room_id), Player(room_id)
+    await a.connect(url)
+    await b.connect(url)
+
+    # 利用首次移动不限速进场定位：a→(90,50)，b→(10,50)，相距 80
+    await a.send("move", {"x": 90, "y": 50})
+    await a.wait_for("moved")
+    await b.send("move", {"x": 10, "y": 50})
+    await b.wait_for("moved")
+
+    # chat 不走 AOI：相距 80 仍可达
+    a.events.clear()
+    await b.send("chat", {"content": "hello from b"})
+    chat = await a.wait_for("chat")
+    check("chat 不受视野限制", chat["data"]["content"] == "hello from b")
+
+    # a 小步移动 (90→89)：本人必收回执，b 超出视野收不到
+    await asyncio.sleep(0.3)  # 限速冷却（1 单位）
+    a.events.clear()
+    b.events.clear()
+    await a.send("move", {"x": 89, "y": 50})
+    moved = await a.wait_for("moved")
+    check("本人始终收到自己的 moved", moved["data"]["connectionId"] == a.id
+          and moved["data"]["x"] == 89)
+    await asyncio.sleep(0.6)
+    check("视野外(相距79)移动不刷新", len(b.all("moved")) == 0)
+
+    # a → (60,50)：距 b=50，仍超视野
+    await asyncio.sleep(2.1)  # 29 单位限速冷却（29/15≈1.94s）
+    await a.send("move", {"x": 60, "y": 50})
+    await a.wait_for("moved")
+    await asyncio.sleep(0.4)
+    check("视野外(相距50)仍不刷新", len(b.all("moved")) == 0)
+
+    # a → (24,50)：距 b=14，进入视野后 b 收到刷新
+    await asyncio.sleep(2.6)  # 36 单位限速冷却（36/15=2.4s）
+    await a.send("move", {"x": 24, "y": 50})
+    await a.wait_for("moved")
+    moved_b = await b.wait_for("moved", timeout=3)
+    check("进入视野(相距14≤15)后刷新",
+          moved_b["data"]["connectionId"] == a.id and moved_b["data"]["x"] == 24)
+
+    await a.close()
+    await b.close()
+
+
 async def test_cleanup(url: str, http_base: str, room_id: int = 35):
     print(f"[测试5] 退房/断连清理（房间 {room_id}）")
     a, b = Player(room_id), Player(room_id)
@@ -231,6 +280,7 @@ async def main() -> int:
     await test_spawn_and_move(args.url)
     await test_bounds_clamp(args.url)
     await test_speed_limit(args.url)
+    await test_vision(args.url)
     await test_cleanup(args.url, http_base)
 
     print()

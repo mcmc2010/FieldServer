@@ -8,7 +8,9 @@
     1. 错误处理：未入房参战 / 未开战攻击 / 攻击队友 / 攻击阵亡者
     2. 完整对局：5v5 组队 → 自动开战 → 攻击 → 阵亡 → 分胜负 → 自动重置
     3. 对战中断连：按阵亡处理并广播 battle_player_died(reason=leave)
-    4. 并行对战：16 个房间同时打完一场
+    4. 攻击距离：超出射程攻击被拒，进入射程后成功（AttackRange=10）
+    5. 走位对局：拉开距离无法互殴，走位靠近后完成整场对局
+    6. 并行对战：16 个房间同时打完一场
 """
 import argparse
 import asyncio
@@ -19,6 +21,9 @@ from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed
 
 FAILURES: list[str] = []
+
+# 与 rooms.yaml 的 Battle.AttackRange 一致
+ATTACK_RANGE = 10.0
 
 
 def check(name: str, ok: bool, detail: str = ""):
@@ -106,6 +111,18 @@ class Player:
                 await self.ws.close()
             except ConnectionClosed:
                 pass
+
+
+async def wait_moved_of(p: Player, timeout: float = 5) -> dict:
+    """等待指定玩家自己的 moved 回执（过滤他人移动广播）。"""
+    deadline = asyncio.get_event_loop().time() + timeout
+    while True:
+        for e in p.all("moved"):
+            if e["data"]["connectionId"] == p.id:
+                return e
+        if asyncio.get_event_loop().time() > deadline:
+            raise TimeoutError(f"等待 {p.id} 的 moved 超时")
+        await asyncio.sleep(0.01)
 
 
 async def fight_until_end(attackers: list[Player], defenders: list[Player]):
@@ -209,8 +226,87 @@ async def test_disconnect_mid_battle(url: str, room_id: int = 2):
     await asyncio.gather(*(p.close() for p in team_a[1:] + team_b))
 
 
+async def test_attack_range(url: str, room_id: int = 42):
+    print(f"[测试4] 攻击距离（房间 {room_id}，射程={ATTACK_RANGE}）")
+    team_a = [Player(room_id) for _ in range(5)]
+    team_b = [Player(room_id) for _ in range(5)]
+    all_p = team_a + team_b
+    await asyncio.gather(*(p.connect(url, "A") for p in team_a),
+                         *(p.connect(url, "B") for p in team_b))
+    await asyncio.gather(*(p.wait_for("battle_started") for p in all_p))
+
+    a0, b0 = team_a[0], team_b[0]
+
+    # 全员出生同点 (50,50)：距离 0 ≤ 10，近战攻击成功
+    await a0.send("battle_action", {"action": "attack", "targetId": b0.id})
+    await a0.wait_for_n("battle_action_event", 1)
+    ev = a0.all("battle_action_event")[-1]["data"]
+    check("近身攻击成功", ev["targetId"] == b0.id and ev["targetHp"] == 80,
+          f"targetHp={ev['targetHp']}")
+
+    # b0 传送到 (90,50)（首次移动不限速），距 a0 = 40 > 射程
+    await b0.send("move", {"x": 90, "y": 50})
+    await wait_moved_of(b0)
+
+    before = len(a0.all("battle_action_event"))
+    await a0.send("battle_action", {"action": "attack", "targetId": b0.id})
+    await asyncio.sleep(0.3)
+    check("超出射程攻击被拒",
+          any("超出攻击范围" in e for e in a0.errors), f"errors={a0.errors}")
+    check("超程攻击未产生伤害事件", len(a0.all("battle_action_event")) == before)
+
+    # a0 传送到 (81,50)（首次移动不限速），距 b0 = 9 ≤ 射程
+    await a0.send("move", {"x": 81, "y": 50})
+    await wait_moved_of(a0)
+
+    await a0.send("battle_action", {"action": "attack", "targetId": b0.id})
+    await a0.wait_for_n("battle_action_event", before + 1)
+    ev = a0.all("battle_action_event")[-1]["data"]
+    check("进入射程后攻击成功", ev["targetId"] == b0.id and ev["targetHp"] == 60,
+          f"targetHp={ev['targetHp']}")
+
+    await asyncio.gather(*(p.close() for p in all_p))
+
+
+async def test_positioning_battle(url: str, room_id: int = 43):
+    print(f"[测试5] 走位对局（房间 {room_id}：必须走位进入射程才能击杀）")
+    team_a = [Player(room_id) for _ in range(5)]
+    team_b = [Player(room_id) for _ in range(5)]
+    all_p = team_a + team_b
+    await asyncio.gather(*(p.connect(url, "A") for p in team_a),
+                         *(p.connect(url, "B") for p in team_b))
+    await asyncio.gather(*(p.wait_for("battle_started") for p in all_p))
+
+    # B 队传送至远处散点（x=90），A 队传送至对应近身位（x=82，距 8 ≤ 10）
+    ys = [10, 30, 50, 70, 90]
+    for p, y in zip(team_b, ys):
+        await p.send("move", {"x": 90, "y": y})
+        await wait_moved_of(p)
+    for p, y in zip(team_a, ys):
+        await p.send("move", {"x": 82, "y": y})
+        await wait_moved_of(p)
+
+    # A0 → B1：横向 8、纵向 20，距离≈21.5 > 射程 → 被拒
+    await team_a[0].send("battle_action", {"action": "attack", "targetId": team_b[1].id})
+    await asyncio.sleep(0.3)
+    check("斜线超程攻击被拒", any("超出攻击范围" in e for e in team_a[0].errors))
+
+    # A[i] 与 B[i] 距离 8：逐对集火歼灭
+    for i in range(5):
+        for _ in range(5):
+            await team_a[i].send("battle_action", {"action": "attack", "targetId": team_b[i].id})
+
+    ended = await team_a[0].wait_for("battle_ended", timeout=30)
+    check("走位对局 A 队获胜", ended["data"]["winnerTeam"] == "A"
+          and ended["data"]["teamBAlive"] == 0,
+          f"winner={ended['data']['winnerTeam']}")
+    check("阵亡数=5", len(team_a[0].all("battle_player_died")) == 5)
+
+    await asyncio.gather(*(p.close() for p in all_p))
+
+
 async def test_parallel_battles(url: str, room_base: int = 10, count: int = 16):
-    print(f"[测试4] {count} 个房间并行 5v5（房间 {room_base}~{room_base + count - 1}）")
+    print(f"[测试6] {count} 个房间并行 5v5（房间 {room_base}~{room_base + count - 1}）")
 
     async def run_room(room_id: int) -> str | None:
         team_a = [Player(room_id) for _ in range(5)]
@@ -243,6 +339,8 @@ async def main() -> int:
     await test_errors(args.url)
     await test_full_battle(args.url, http_base)
     await test_disconnect_mid_battle(args.url)
+    await test_attack_range(args.url)
+    await test_positioning_battle(args.url)
     await test_parallel_battles(args.url)
 
     print()

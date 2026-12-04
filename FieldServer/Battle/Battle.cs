@@ -2,6 +2,7 @@ using System.Text.Json;
 using FieldServer.Configuration;
 using FieldServer.Connections;
 using FieldServer.Messaging;
+using FieldServer.Movement;
 
 namespace FieldServer.Battle;
 
@@ -17,13 +18,16 @@ public sealed class Battle : IBattle
     private readonly Dictionary<string, BattlePlayer> _players = new();
     private readonly BattleOptions _options;
     private readonly IGlobalObserver _observer;
+    private readonly IMovementManager _movements;
     private readonly ILogger _logger;
 
-    public Battle(int roomId, BattleOptions options, IGlobalObserver observer, ILogger logger)
+    public Battle(int roomId, BattleOptions options, IGlobalObserver observer,
+        IMovementManager movements, ILogger logger)
     {
         RoomId = roomId;
         _options = options;
         _observer = observer;
+        _movements = movements;
         _logger = logger;
     }
 
@@ -104,6 +108,27 @@ public sealed class Battle : IBattle
             if (target.Team == actor.Team) { Reply(connection, OutgoingMessage.Error("不能攻击队友")); return; }
             if (!target.Alive) { Reply(connection, OutgoingMessage.Error("目标已阵亡")); return; }
 
+            // 攻击距离校验（AttackRange=0 关闭）：比对双方位置，位置缺失视为目标不可达
+            if (_options.AttackRange > 0)
+            {
+                var movement = _movements.GetMovement(RoomId);
+                if (movement is null
+                    || !movement.TryGet(actor.Id, out var actorPos)
+                    || !movement.TryGet(targetId, out var targetPos))
+                {
+                    Reply(connection, OutgoingMessage.Error("无法获取双方位置，攻击失败"));
+                    return;
+                }
+                var dx = actorPos.X - targetPos.X;
+                var dy = actorPos.Y - targetPos.Y;
+                var range = _options.AttackRange;
+                if (dx * dx + dy * dy > range * range)
+                {
+                    Reply(connection, OutgoingMessage.Error($"目标超出攻击范围（{range}）"));
+                    return;
+                }
+            }
+
             target.Hp = Math.Max(0, target.Hp - _options.AttackDamage);
             Broadcast(OutgoingMessage.Of(MessageTypes.BattleActionEvent,
                 new BattleActionEventPayload(RoomId, actor.Id, "attack", target.Id, _options.AttackDamage, target.Hp)));
@@ -172,6 +197,6 @@ public sealed class Battle : IBattle
         foreach (var player in _players.Values)
             if (player.Id != excludeId)
                 player.Connection.EnqueueRaw(payload);
-        _observer.Fanout(payload); // 全局观察者（dashboard）收到全量对战事件
+        _observer.Fanout(RoomId, payload); // 全局观察者（dashboard）收到全量对战事件
     }
 }

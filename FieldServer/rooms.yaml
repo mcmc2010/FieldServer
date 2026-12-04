@@ -8,11 +8,26 @@ FieldServer:
   SendQueueCapacity: 1024
   # 单条消息最大字节数
   MaxMessageBytes: 4096
+  # chat 内容最大字符数
+  MaxChatLength: 200
+  # 观察者（dashboard）发送队列容量：满时丢最旧帧，不因溢出断开连接
+  ObserverQueueCapacity: 8192
+  # 每连接限流（令牌桶，数值为每秒消息数；0 = 不限流）
+  RateLimit:
+    Enabled: true
+    Default: 60          # 未单独配置的类型
+    Move: 30
+    Chat: 200            # 需容纳客户端突发（ws_bench 每连接连发 100 条）
+    BattleAction: 20
+    BurstMultiplier: 2   # 桶容量 = 速率 × 倍率
+    MaxViolations: 2000  # 累计超限达到该次数即断开连接（持续洪泛才触发）
   # 对战配置（TeamSize=5 即 5v5）
   Battle:
     TeamSize: 5
     PlayerHp: 100
     AttackDamage: 20
+    # 攻击距离（0 = 不校验）
+    AttackRange: 10
   # 移动配置（场地为 [0, FieldWidth] x [0, FieldHeight] 的 2D 矩形）
   Movement:
     FieldWidth: 100
@@ -21,3 +36,5 @@ FieldServer:
     MoveSpeed: 10
     # 速度校验容差倍率（容忍客户端 tick 抖动）
     SpeedTolerance: 1.5
+    # 视野半径：超出视野的玩家 moved 不刷新（0 = 关闭，全房间广播）
+    VisionRange: 15

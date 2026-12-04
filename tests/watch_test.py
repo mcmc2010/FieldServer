@@ -7,9 +7,12 @@
 验证内容:
     1. watch_all 注册成功，收到 watching 回执
     2. 观察者收到多个房间的 moved/chat 广播（本人不入房）
-    3. 观察者收到对战事件（battle_started/action/ended）
-    4. 非观察者收不到其他房间事件（隔离性对照）
+    3. 非观察者收不到其他房间事件（隔离性对照）
+    4. 观察者收到对战事件（battle_started/action/ended）
     5. 观察者断连后不影响房间通信
+    6. watch_all 指定 roomId：只收到该房间事件（服务端过滤）
+    7. 观察者只读隔离：业务消息被拒；已入房连接不能注册观察者
+    8. 洪峰下观察者不断连（观察者队列满时丢最旧帧，不当作慢消费者踢掉）
 """
 import argparse
 import asyncio
@@ -74,6 +77,15 @@ class Client:
                 await self.ws.close()
             except ConnectionClosed:
                 pass
+
+    def pause(self):
+        """停止读取（模拟卡顿的监控端 / 慢消费者）。"""
+        if self._recv_task:
+            self._recv_task.cancel()
+            self._recv_task = None
+
+    def resume(self):
+        self._recv_task = asyncio.create_task(self._recv_loop())
 
 
 async def join_room(client: Client, room_id: int):
@@ -158,6 +170,72 @@ async def main() -> int:
     check("观察者断开后房间通信正常", reply["data"]["from"] == p1.id)
 
     await asyncio.gather(p1.close(), p2.close(), *(c.close() for c in team))
+
+    print("[测试6] watch_all 指定 roomId（服务端按房间过滤）")
+    room_watcher = Client()
+    await room_watcher.open(args.url)
+    await room_watcher.send("watch_all", {"roomId": 53})
+    watching2 = await room_watcher.wait_for("watching")
+    check("watching 回执携带 roomId", watching2["data"].get("roomId") == 53,
+          json.dumps(watching2["data"]))
+
+    q1, q2 = Client(), Client()
+    await q1.open(args.url)
+    await q2.open(args.url)
+    await join_room(q1, 53)
+    await join_room(q2, 54)
+    await q1.send("chat", {"content": "in room 53"})
+    await q2.send("chat", {"content": "in room 54"})
+    await room_watcher.wait_for("chat", pred=lambda e: e["data"]["roomId"] == 53)
+    await asyncio.sleep(0.6)
+    check("收到订阅房间 53 的 chat",
+          any(e["data"]["content"] == "in room 53" for e in room_watcher.all("chat")))
+    seen_rooms = sorted({e["data"]["roomId"] for e in room_watcher.events if "roomId" in e["data"]})
+    check("未收到未订阅房间 54 的事件", seen_rooms == [53], f"收到房间: {seen_rooms}")
+
+    print("[测试7] 观察者只读隔离")
+    await room_watcher.send("join", {"roomId": 53})
+    await room_watcher.send("chat", {"content": "observer tries to talk"})
+    await room_watcher.send("move", {"x": 1, "y": 1})
+    await asyncio.sleep(0.5)
+    check("观察者业务消息被拒", sum("只读" in e for e in room_watcher.errors) >= 3,
+          f"errors={room_watcher.errors}")
+
+    await q1.send("watch_all", {})
+    await asyncio.sleep(0.4)
+    check("已入房连接注册观察者被拒",
+          any("观察者不能加入房间" in e for e in q1.errors), f"errors={q1.errors}")
+    check("q1 未收到 watching 回执", len(q1.all("watching")) == 0)
+
+    print("[测试8] 洪峰下观察者不断连（队列满丢最旧帧）")
+    flood_conns, flood_msgs = 64, 300
+    flood_rooms = list(range(60, 60 + flood_conns))
+    senders = [Client() for _ in flood_rooms]
+    await asyncio.gather(*(c.open(args.url) for c in senders))
+    await asyncio.gather(*(join_room(senders[i], flood_rooms[i]) for i in range(flood_conns)))
+
+    flood_watcher = Client()
+    await flood_watcher.open(args.url)
+    await flood_watcher.send("watch_all", {})
+    await flood_watcher.wait_for("watching")
+    flood_watcher.pause()  # 停止读取：模拟卡顿的监控端（慢消费者）
+
+    async def flood(c: Client):
+        for i in range(flood_msgs):
+            await c.send("chat", {"content": f"flood {i}"})
+
+    await asyncio.gather(*(flood(c) for c in senders))
+    await asyncio.sleep(2.0)
+    flood_watcher.resume()
+    await flood_watcher.send("ping", {"timestamp": 7})
+    try:
+        pong = await flood_watcher.wait_for("pong", timeout=30)
+        check("洪峰后观察者连接仍存活（未因队列溢出被踢）", pong["data"]["timestamp"] == 7)
+    except TimeoutError:
+        check("洪峰后观察者连接仍存活（未因队列溢出被踢）", False, "未收到 pong（连接可能被断开）")
+
+    await asyncio.gather(*(c.close() for c in senders), flood_watcher.close(),
+                         room_watcher.close(), q1.close(), q2.close())
 
     print()
     if FAILURES:

@@ -61,6 +61,17 @@ public sealed class Room : IRoom
             if (id == excludeConnectionId) continue;
             member.EnqueueRaw(payload);
         }
-        _observer.Fanout(payload); // 全局观察者（dashboard）收到全量房间事件
+        _observer.Fanout(Id, payload); // 全局观察者（dashboard）收到全量房间事件
+    }
+
+    public void Broadcast(OutgoingMessage message, Func<string, bool> includeMember)
+    {
+        var payload = JsonSerializer.SerializeToUtf8Bytes(message, JsonOptions);
+        foreach (var (id, member) in _members)
+        {
+            if (!includeMember(id)) continue;
+            member.EnqueueRaw(payload);
+        }
+        _observer.Fanout(Id, payload); // 观察者不受过滤影响：监控需要全图
     }
 }

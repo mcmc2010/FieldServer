@@ -33,6 +33,7 @@ class BenchClient:
         self.id = ""
         self.joined = asyncio.Event()
         self.chat_received = 0
+        self.errors: list[str] = []
         self._recv_task: asyncio.Task | None = None
 
     async def connect_and_join(self, url: str):
@@ -51,6 +52,8 @@ class BenchClient:
                 elif t == "joined":
                     self.id = msg["data"]["connectionId"]
                     self.joined.set()
+                elif t == "error":
+                    self.errors.append(msg["data"]["content"])
         except (ConnectionClosed, asyncio.CancelledError):
             pass
 
@@ -129,6 +132,11 @@ async def main() -> int:
     print(f"丢失:       {missing:,}")
     print(f"总耗时:     {elapsed:.2f}s")
     print(f"投递吞吐:   {received / elapsed:,.0f} msg/s")
+
+    rate_limited = sum("过于频繁" in e for c in clients for e in c.errors)
+    if rate_limited:
+        print(f"[警告] 有 {rate_limited:,} 条消息被限流拒绝（RateLimit.Chat 低于突发量），"
+              f"零丢失结论不成立；请调高 rooms.yaml 的 RateLimit.Chat/BurstMultiplier 或减少 --messages")
 
     # 3. 断开后验证成员清理
     await asyncio.gather(*(c.close() for c in clients))

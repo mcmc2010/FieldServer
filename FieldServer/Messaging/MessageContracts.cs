@@ -77,7 +77,8 @@ public sealed record ErrorPayload(string Content);
 
 // ---- 监控消息载荷 ----
 
-public sealed record WatchingPayload(int RoomCount, int WatcherCount);
+/// <summary>观察者回执：RoomId 为 null 表示订阅全服，否则只订阅该房间。</summary>
+public sealed record WatchingPayload(int RoomCount, int WatcherCount, int? RoomId);
 
 // ---- 移动消息载荷 ----
 

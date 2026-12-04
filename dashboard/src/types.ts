@@ -76,10 +76,22 @@ export interface BattleEndedPayload {
 export interface WatchingPayload {
   roomCount: number;
   watcherCount: number;
+  roomId: number | null; // null = 订阅全服
 }
 
 export interface RoomsResponse {
   roomCount: number;
   totalMembers: number;
   rooms: { id: number; name: string; memberCount: number }[];
+}
+
+export interface MovementPlayer {
+  connectionId: string;
+  x: number;
+  y: number;
+}
+
+export interface MovementResponse {
+  roomId: number;
+  players: MovementPlayer[];
 }

@@ -12,8 +12,11 @@ using FieldServer.Services;
 var builder = WebApplication.CreateBuilder(args);
 
 // ---- 配置：YAML 驱动（房间数等在 rooms.yaml 中调整）----
-var yamlPath = Path.Combine(AppContext.BaseDirectory, "rooms.yaml");
-builder.Configuration.AddYamlFile(yamlPath, optional: false, reloadOnChange: false);
+// 统一从程序集目录读取：直接从仓库根用 `dotnet path/to/FieldServer.dll` 启动时，
+// content root 是当前工作目录，默认的 appsettings.json 不会被加载（控制台噪音来源）。
+var baseDir = AppContext.BaseDirectory;
+builder.Configuration.AddYamlFile(Path.Combine(baseDir, "rooms.yaml"), optional: false, reloadOnChange: false);
+builder.Configuration.AddJsonFile(Path.Combine(baseDir, "appsettings.json"), optional: true, reloadOnChange: false);
 builder.Services.Configure<FieldServerOptions>(
     builder.Configuration.GetSection(FieldServerOptions.SectionName));
 
